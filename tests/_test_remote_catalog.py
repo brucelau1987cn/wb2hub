@@ -125,8 +125,12 @@ class RemoteCatalogTests(unittest.TestCase):
             P.model_entry("hy4-preview", entries["hy4-preview"])["credits"],
             "x0.29")
 
-    def test_live_zero_does_not_overwrite_a_known_paid_price(self):
-        """Issue #774: a remote x0.00 placeholder must not hide real billing."""
+    def test_live_zero_without_promotion_does_not_overwrite_known_paid(self):
+        """Issue #774 remains protected: unproven zero is not a promotion.
+
+        Active official intl promotions are covered separately by
+        test_catalog_promotions; the paid sg entry has no such evidence here.
+        """
         meta = dict(INTL_META)
         meta["deepseek-v4.1-flash-sg"] = {"credits": "x0.00"}
         P.fetch_remote_product_config = (

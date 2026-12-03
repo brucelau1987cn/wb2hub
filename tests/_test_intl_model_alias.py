@@ -1,12 +1,10 @@
-"""国际版 DeepSeek 出站别名：base 显示，-sg 实际请求。
+"""国际版 DeepSeek 独立出站 ID：base 与 -sg 不再互相映射。
 
     python tests/_test_intl_model_alias.py
 
-背景：国际版上游 2026-11 把对话模型换成了 `-sg` 这一支，官方客户端的模型目录
-里只有 `-sg`；继续发旧 ID 的账号会收到 429 / code 6004（旧额度桶已空）。网关的
-约定是：客户端与 /v1/models 仍使用逻辑 ID `deepseek-v4.1-flash`，API Key 权限也按
-逻辑 ID 检查；只有真正发往 intl 上游的 body 改成 `-sg`。这里钉住这层边界，以及
-聊天 / Responses / Anthropic 三条协议和用量记录。
+2026-12 官方目录同时列出免费活动 base 和付费 -sg。旧 base→sg 契约已作废；
+客户端、账号禁用、Key 许可、出站及计费模型名称必须一致，不得免费转付费。
+保留聊天 / Responses / Anthropic、探测和用量记录边界回归。
 """
 import gzip
 import io
@@ -30,8 +28,8 @@ RENAMED = "deepseek-v4.1-flash-sg"
 
 
 class AliasTests(unittest.TestCase):
-    def test_intl_renames_the_legacy_id(self):
-        self.assertEqual(P.intl_model_alias(LEGACY, "intl"), RENAMED)
+    def test_intl_keeps_explicit_base_id(self):
+        self.assertEqual(P.intl_model_alias(LEGACY, "intl"), LEGACY)
 
     def test_renamed_id_is_stable(self):
         self.assertEqual(P.intl_model_alias(RENAMED, "intl"), RENAMED)
@@ -40,10 +38,10 @@ class AliasTests(unittest.TestCase):
         for realm in ("cn", "codearts"):
             self.assertEqual(P.intl_model_alias(LEGACY, realm), LEGACY)
 
-    def test_apply_rewrites_the_body(self):
+    def test_apply_keeps_explicit_body(self):
         payload = {"model": LEGACY}
-        self.assertEqual(P.apply_intl_model_alias(payload, "intl"), RENAMED)
-        self.assertEqual(payload["model"], RENAMED)
+        self.assertEqual(P.apply_intl_model_alias(payload, "intl"), LEGACY)
+        self.assertEqual(payload["model"], LEGACY)
 
     def test_ingress_hook_is_a_noop(self):
         payload = {"model": LEGACY}
@@ -154,15 +152,21 @@ class OutboundBoundaryTests(unittest.TestCase):
         self.addCleanup(response.close)
         return response, account, sent
 
-    def test_open_upstream_sends_the_alias_and_keeps_logical_input(self):
+    def test_open_upstream_sends_exact_base_id(self):
         payload = {"model": LEGACY, "messages": [
             {"role": "user", "content": "hi"}]}
         response, _account, sent = self.open(payload)
         self.assertEqual(payload["model"], LEGACY)
-        self.assertEqual(sent["model"], RENAMED)
-        self.assertEqual(response._wb_billed_model, RENAMED)
+        self.assertEqual(sent["model"], LEGACY)
+        self.assertEqual(getattr(response, "_wb_billed_model", LEGACY), LEGACY)
 
-    def test_prebuilt_body_is_copied_before_alias(self):
+    def test_open_upstream_sends_exact_sg_id(self):
+        response, _account, sent = self.open(
+            {"model": RENAMED, "messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(sent["model"], RENAMED)
+        self.assertEqual(getattr(response, "_wb_billed_model", RENAMED), RENAMED)
+
+    def test_prebuilt_body_keeps_exact_base_id(self):
         payload = {"model": LEGACY, "messages": [
             {"role": "user", "content": "hi"}]}
         forwarded = {"model": LEGACY, "messages": payload["messages"]}
@@ -177,7 +181,7 @@ class OutboundBoundaryTests(unittest.TestCase):
                 payload, target_realm="intl", prebuilt_body=forwarded)
         self.addCleanup(response.close)
         self.assertEqual(forwarded["model"], LEGACY)
-        self.assertEqual(sent["model"], RENAMED)
+        self.assertEqual(sent["model"], LEGACY)
 
     def test_key_restriction_still_checks_the_logical_id(self):
         entry = {"id": "k1", "name": "base only", "models": [LEGACY]}
@@ -193,8 +197,9 @@ class OutboundBoundaryTests(unittest.TestCase):
             P.record_upstream_usage(
                 response, LEGACY,
                 {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3})
-        self.assertEqual(saved[0]["model"], RENAMED)
-        self.assertEqual(saved[0]["requested_model"], LEGACY)
+        self.assertEqual(saved[0]["model"], LEGACY)
+        # No separate requested_model is needed when billed == requested.
+        self.assertEqual(saved[0].get("requested_model", LEGACY), LEGACY)
 
 
 class BridgeLogicalModelTests(unittest.TestCase):
@@ -256,14 +261,14 @@ class ProbeAccountTests(unittest.TestCase):
             A.urlopen = previous
         return seen.get("model"), seen.get("row")
 
-    def test_panel_test_sends_the_renamed_id(self):
+    def test_panel_test_sends_exact_base_id(self):
         sent, row = self.sent_model("workbuddy", LEGACY)
-        self.assertEqual(sent, RENAMED)
+        self.assertEqual(sent, LEGACY)
         self.assertEqual(row["model"], LEGACY)
 
-    def test_panel_test_renames_the_gzipped_cli_body(self):
+    def test_panel_test_keeps_exact_gzipped_cli_model(self):
         sent, row = self.sent_model("cli", LEGACY)
-        self.assertEqual(sent, RENAMED)
+        self.assertEqual(sent, LEGACY)
         self.assertEqual(row["model"], LEGACY)
 
 

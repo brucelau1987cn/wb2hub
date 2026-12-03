@@ -22,14 +22,14 @@ docker compose up -d --build
 
 打开 [最新正式版下载页](https://github.com/brucelau1987cn/wb2hub/releases/latest)，选择 `wb2hub-vX.Y.Z-source.tar.gz` 和同版 `SHA256SUMS`。这是 **Docker 源码构建包**，不是 Windows 安装器或预构建镜像；需要 Docker Engine、Compose v2 及构建时联网。
 
-以下固定为 v0.3.1，新装时在一个全新的目录执行；不要解压覆盖已有账号目录：
+以下固定为 v0.3.2，新装时在一个全新的目录执行；不要解压覆盖已有账号目录：
 
 ```bash
-curl -fLO https://github.com/brucelau1987cn/wb2hub/releases/download/v0.3.1/wb2hub-v0.3.1-source.tar.gz
-curl -fLO https://github.com/brucelau1987cn/wb2hub/releases/download/v0.3.1/SHA256SUMS
+curl -fLO https://github.com/brucelau1987cn/wb2hub/releases/download/v0.3.2/wb2hub-v0.3.2-source.tar.gz
+curl -fLO https://github.com/brucelau1987cn/wb2hub/releases/download/v0.3.2/SHA256SUMS
 sha256sum -c SHA256SUMS
-tar -xzf wb2hub-v0.3.1-source.tar.gz
-cd wb2hub-v0.3.1
+tar -xzf wb2hub-v0.3.2-source.tar.gz
+cd wb2hub-v0.3.2
 cp .env.example .env
 # 编辑 .env，设置独立且足够强的 API_KEY，再启动：
 docker compose up -d --build
@@ -56,6 +56,13 @@ docker compose -f docker-compose.yml logs --tail=100
 默认仅绑定 loopback。浏览器通过本机 `http://127.0.0.1:7863/` 或安全隧道访问，模型 base URL 为 `http://127.0.0.1:7863/v1`。首次使用立即设置强面板密码；API key 与面板密码是不同的访问控制，不把 key 放进分享链接。需要远程使用时先配置 HTTPS 和访问控制，不直接暴露管理面板。
 
 账号通过面板添加，持久数据保存在 `accounts/`、`usage/`、`subbridge-data/`，均已忽略。**不要把这些目录、.env、备份或日志提交到 GitHub。**
+
+## v0.3.2 模型路由升级注意
+
+- 国际版 `deepseek-v4.1-flash` 与 `deepseek-v4.1-flash-sg` 是不同出站目标，不再自动互换。原账号禁用名单不会被清空；若之前只禁用了 `-sg`，升级后无后缀版本不再受该条禁用影响，请按自己的意图核对两个模型。
+- 仅验证通过且处于有效期内的官方免费活动可覆盖旧内置收费倍率；列表展示活动截止时间。到期后撤销活动免费标记，不保证官方持续免费，也不将元数据等同于真实账单零扣费。
+- 已有 Docker 实例请保留原 Compose、`.env`、账号、用量和其他挂载；如果覆盖挂载了旧 `dashboard.html`，升级时同步新版页面，否则新后端会被旧 UI 遮蔽。
+- 本次发布不自动更新或重启现有实例，不承诺面板一键更新。仍按下文流程备份、构建、受控切换并验证。
 
 ## 自己更新的流程
 
