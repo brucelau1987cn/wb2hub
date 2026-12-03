@@ -8,54 +8,53 @@ WorkBuddy 多账号网关的**私有独立维护版**，基于原 workbuddy2api-
 
 原有代码沿用各自许可；Buddy Switch 来源适配部分为 **PolyForm Noncommercial 1.0.0**，并非 MIT。本私有维护版按个人非商业用途维护，不应把整包视为可商用的 MIT 分发物。版权、固定来源和完整第三方许可见 [NOTICE.md](NOTICE.md) 与 [licenses/buddy-switch/LICENSE](licenses/buddy-switch/LICENSE)。
 
-## 本地部署
+## Docker Compose 部署（推荐）
+
+默认使用预构建镜像 `ghcr.io/brucelau1987cn/wb2hub:latest`，无需安装 Git、Go 或本地编译。镜像发布完成且包设为 Public 后，可匿名拉取；仓库公开不代表 GHCR 包自动公开。
+
+新装时在空目录下载两份配置，**不要覆盖已有部署的 Compose 或 `.env`**：
 
 ```bash
-gh repo clone brucelau1987cn/wb2hub
-cd wb2hub
-cp .env.example .env
+curl -fLO https://raw.githubusercontent.com/brucelau1987cn/wb2hub/main/compose.yml
+curl -fLo .env https://raw.githubusercontent.com/brucelau1987cn/wb2hub/main/.env.example
 # 编辑 .env，设置独立且足够强的 API_KEY。
-docker compose up -d --build
-```
-
-### 下载正式版安装（无需 Git）
-
-打开 [最新正式版下载页](https://github.com/brucelau1987cn/wb2hub/releases/latest)，选择 `wb2hub-vX.Y.Z-source.tar.gz` 和同版 `SHA256SUMS`。这是 **Docker 源码构建包**，不是 Windows 安装器或预构建镜像；需要 Docker Engine、Compose v2 及构建时联网。
-
-以下固定为 v0.3.2，新装时在一个全新的目录执行；不要解压覆盖已有账号目录：
-
-```bash
-curl -fLO https://github.com/brucelau1987cn/wb2hub/releases/download/v0.3.2/wb2hub-v0.3.2-source.tar.gz
-curl -fLO https://github.com/brucelau1987cn/wb2hub/releases/download/v0.3.2/SHA256SUMS
-sha256sum -c SHA256SUMS
-tar -xzf wb2hub-v0.3.2-source.tar.gz
-cd wb2hub-v0.3.2
-cp .env.example .env
-# 编辑 .env，设置独立且足够强的 API_KEY，再启动：
-docker compose up -d --build
+docker compose pull
+docker compose up -d
 docker compose ps
 ```
 
-以后下载最新正式版请使用上面的 `/releases/latest` 页面；不要使用旧版本详情页或旧附件链接。仓库默认分支代码可能领先 Release，只有正式发布后下载包才会更新。应用面板的版本检查不等于自动部署，已有实例升级仍需备份、保留自己的端口/凭据/挂载并受控切换。
+默认仅绑定 loopback。浏览器通过本机 `http://127.0.0.1:7863/` 或安全隧道访问，模型 base URL 为 `http://127.0.0.1:7863/v1`。首次使用立即设置强面板密码；API Key 与面板密码是不同访问控制。远程使用先配置 HTTPS 与访问控制，不直接暴露管理面板。
 
-### Compose 文件入口
-
-仓库同时提供 [`compose.yml`](compose.yml) 和 [`docker-compose.yml`](docker-compose.yml)，内容保持一致，CI 自动检查两者一致性及 Compose 配置有效性。`docker compose` 默认优先读取 `compose.yml`；喜欢上游文件名时可明确使用：
+### 更新与固定版本
 
 ```bash
-# 先按上文复制 .env.example 为 .env，并填写 API_KEY
-docker compose -f docker-compose.yml up -d --build
-docker compose -f docker-compose.yml ps
-docker compose -f docker-compose.yml logs --tail=100
+# 先备份，确认没有正在处理的重要请求；up 会在镜像变化时重建容器。
+docker compose pull
+docker compose up -d
+docker compose ps
 ```
 
-两种入口都**从本仓库源码构建维护版**，不是拉取上游原版镜像；账号、用量与 subbridge 数据均保存在当前项目目录。源码更新后重新执行 `up -d --build`，不要用上游的 `docker compose pull` 代替构建，也不启用 Watchtower 自动覆盖维护版。
+默认 `latest` 跟随正式稳定版；需要固定版本时，在 `.env` 设置 `WB2HUB_TAG=0.3.3`，再执行上述命令。固定版本不会自行跳到下一版，需要手动修改该值。**拉取成功不会自动重启，仍需执行 up；不要使用 `down -v`。**
 
-**这两份是新部署模板，不是已有生产目录的替换文件。** 已有实例应保留原容器名、端口、数据路径和凭据，备份并核对差异后再升级；不要在现有生产容器旁直接启动第二份。只复制 YAML 文件不能构建镜像，需要完整仓库和 `.env`。
+两个默认入口 [`compose.yml`](compose.yml) 与 [`docker-compose.yml`](docker-compose.yml) 内容相同，都使用本维护版 GHCR 镜像。已有实例应仅按自身配置调整镜像字段、移除阻止拉取的 `pull_policy: never`，保留原容器名、端口、凭据及挂载；不要拿新装模板整体覆盖。旧 `dashboard.html` 覆盖挂载会挡住镜像内新版页面，确认无自定义修改后应备份并移除该覆盖。
 
-默认仅绑定 loopback。浏览器通过本机 `http://127.0.0.1:7863/` 或安全隧道访问，模型 base URL 为 `http://127.0.0.1:7863/v1`。首次使用立即设置强面板密码；API key 与面板密码是不同的访问控制，不把 key 放进分享链接。需要远程使用时先配置 HTTPS 和访问控制，不直接暴露管理面板。
+账号、用量与 subbridge 数据分别保存在 `accounts/`、`usage/`、`subbridge-data/`；现有命名卷用户继续保留原卷。**不要提交这些目录、`.env`、备份或日志。** 发布镜像不携带真实账号，也不自动部署或启用 Watchtower。
 
-账号通过面板添加，持久数据保存在 `accounts/`、`usage/`、`subbridge-data/`，均已忽略。**不要把这些目录、.env、备份或日志提交到 GitHub。**
+完整说明、首次 GHCR 可见性设置与回滚见 [容器镜像说明](docs/CONTAINER-IMAGES.md)。
+
+### 源码包与本地构建
+
+[正式下载页](https://github.com/brucelau1987cn/wb2hub/releases/latest) 继续提供 `wb2hub-vX.Y.Z-source.tar.gz` 和 `SHA256SUMS`。源码包并非 Windows 安装器或离线镜像；可以用默认 Compose 拉镜像，或用独立 [`compose.build.yml`](compose.build.yml) 从本地源码构建：
+
+```bash
+git clone https://github.com/brucelau1987cn/wb2hub.git
+cd wb2hub
+cp .env.example .env
+# 编辑 .env 后，明确选择源码构建入口：
+docker compose -f compose.build.yml up -d --build
+```
+
+以下版本的模型路由变化也适用于后续镜像。
 
 ## v0.3.2 模型路由升级注意
 
@@ -64,15 +63,12 @@ docker compose -f docker-compose.yml logs --tail=100
 - 已有 Docker 实例请保留原 Compose、`.env`、账号、用量和其他挂载；如果覆盖挂载了旧 `dashboard.html`，升级时同步新版页面，否则新后端会被旧 UI 遮蔽。
 - 本次发布不自动更新或重启现有实例，不承诺面板一键更新。仍按下文流程备份、构建、受控切换并验证。
 
-## 自己更新的流程
+## 维护与发布流程
 
-1. 在此仓库改源码和对应测试；不得把生产数据复制进仓库。
-2. 提交/推送后，Actions 执行无外网、无真实账号的维护版回归和已审查上游测试，构建 Linux amd64 镜像并做空账号健康检查；另执行 Go 检查及 amd64/arm64 helper 交叉编译。
-3. 检查 CI 成功，给修改打版本标签/写 Release；发布说明不得包含凭据或真实部署地址。
-4. 备份生产账号与用量，检查本地差异，再 `git pull --ff-only`、`docker compose build --pull`、`docker compose up -d`。
-5. 验证 `/health`、原有账号数量及一条真实请求。只改 API 端口不等于实例隔离，测试实例不要挂生产数据。
-
-**不默认自动更新生产，不照搬原仓库的不可用更新地址。** `WB_UPDATE_REPO` 指向本仓库仅用于版本检查；私有 Release 没有配置认证时面板可能显示无法查询。当前推荐上述 Git + Compose 流程，不承诺面板一键升级；不要把高权限 GitHub token 随意放进容器。
+1. 在仓库改源码与测试，不得带入生产数据；CI 验证测试、构建与空账号启动。
+2. 合并审查通过的提交并发布正式 Release 后，由镜像工作流构建发布对应版本；成功前不要假定镜像已可拉取。包首次发布后需设置 Public 并验证匿名 pull。
+3. 已使用镜像的实例备份后执行 `docker compose pull`、`docker compose up -d`；源码构建用户明确使用 `compose.build.yml`。
+4. 检查 `/health`、原有账号数量和有限真实请求。不默认自动部署、不承诺面板一键升级，不把 GitHub token 放进应用容器。
 
 ## 测试
 

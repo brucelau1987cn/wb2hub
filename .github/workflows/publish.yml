@@ -1,0 +1,214 @@
+name: Publish container images
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing published stable release tag (vMAJOR.MINOR.PATCH)
+        required: true
+        type: string
+permissions:
+  contents: read
+# Serialize all versions, not just one tag: latest must not race another release.
+concurrency:
+  group: ghcr-stable-publish
+  cancel-in-progress: false
+jobs:
+  resolve:
+    if: >-
+      github.repository == 'brucelau1987cn/wb2hub' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'release' && github.event.action == 'published' &&
+        github.event.release.draft == false && github.event.release.prerelease == false))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.resolve.outputs.sha }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+    steps:
+      # Policy comes from the workflow commit, never a user-selected branch/ref.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - name: Resolve existing formal release to immutable commit
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: python scripts/container_release.py resolve --tag "$RELEASE_TAG"
+  checks:
+    needs: resolve
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+    with:
+      source_ref: ${{ needs.resolve.outputs.sha }}
+  publish:
+    needs: [resolve, checks]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/brucelau1987cn/wb2hub
+      VERSION: ${{ needs.resolve.outputs.version }}
+      SOURCE_SHA: ${{ needs.resolve.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+          path: source
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          path: release-policy
+      - name: Verify checked-out source
+        run: test "$(git -C source rev-parse HEAD)" = "$SOURCE_SHA"
+      - uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@v3
+      - name: Build and smoke both architectures before any push
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p smoke-results
+          for arch in amd64 arm64; do
+            docker buildx build --platform "linux/$arch" --load --provenance=false \
+              --label "org.opencontainers.image.version=$VERSION" \
+              --label "org.opencontainers.image.revision=$SOURCE_SHA" \
+              --label "org.opencontainers.image.source=https://github.com/brucelau1987cn/wb2hub" \
+              -t "wb2hub:smoke-$arch" ./source
+            # QEMU executes the real arm64 Go helper, not just a compile check.
+            docker run --rm --platform "linux/$arch" --network none --cap-drop ALL \
+              --security-opt no-new-privileges --entrypoint /app/bin/wb-tls-bridge \
+              "wb2hub:smoke-$arch" --help
+            name="wb2hub-smoke-$arch"
+            docker run -d --name "$name" --platform "linux/$arch" --network none \
+              --cap-drop ALL --security-opt no-new-privileges --pids-limit 256 \
+              --memory 2g --cpus 2 -e API_KEY=ci-only-not-a-production-key "wb2hub:smoke-$arch"
+            trap 'docker logs "$name" > "smoke-results/$arch.log" 2>&1; docker rm -fv "$name"' EXIT
+            ready=false
+            for _ in {1..45}; do
+              if docker exec -e EXPECTED_VERSION="$VERSION" "$name" python -c 'import json,os,urllib.request,wb_proxy; r=urllib.request.urlopen("http://127.0.0.1:7863/health",timeout=3); d=json.load(r); v=os.environ["EXPECTED_VERSION"]; assert d["ok"] and d["accounts"] == 0; assert wb_proxy.running_version() == v; assert r.headers["Server"].split()[0].endswith("/" + v)'; then
+                ready=true
+                break
+              fi
+              sleep 2
+            done
+            docker logs "$name" > "smoke-results/$arch.log" 2>&1
+            docker rm -fv "$name"
+            trap - EXIT
+            test "$ready" = true
+          done
+      - name: Refuse existing version tags and calculate monotonic latest
+        id: guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+        run: python release-policy/scripts/container_release.py registry-guard --tag "$RELEASE_TAG" --sha "$SOURCE_SHA"
+      # Only registry preflight/login receive the package-write GITHUB_TOKEN.
+      # No PAT, build secret, build argument or Docker context contains this token.
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Push verified stable version
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: ./source
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ghcr.io/brucelau1987cn/wb2hub:${{ needs.resolve.outputs.version }}
+          labels: |
+            org.opencontainers.image.version=${{ needs.resolve.outputs.version }}
+            org.opencontainers.image.revision=${{ needs.resolve.outputs.sha }}
+            org.opencontainers.image.source=https://github.com/brucelau1987cn/wb2hub
+          annotations: |
+            index:org.opencontainers.image.version=${{ needs.resolve.outputs.version }}
+            index:org.opencontainers.image.revision=${{ needs.resolve.outputs.sha }}
+          provenance: mode=max
+          sbom: true
+      - name: Verify remote version digest and promote latest when safe
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          PROMOTE_LATEST: ${{ steps.guard.outputs.latest }}
+        shell: sh
+        run: |
+          set -eu
+          tab="$(printf '\t')"
+          docker buildx imagetools inspect "$IMAGE:$VERSION" --raw > version-index.json
+          docker buildx imagetools inspect "$IMAGE@$DIGEST" --raw > digest-index.json
+          cmp version-index.json digest-index.json
+          mkdir -p remote-results
+          # Use a file, not process substitution: a policy failure must stop this step.
+          python release-policy/scripts/container_release.py remote-descriptors \
+            --tag "v$VERSION" --sha "$SOURCE_SHA" --index version-index.json \
+            > remote-results/children.tsv
+          while IFS="$tab" read -r arch child_digest; do
+            ref="$IMAGE@$child_digest"
+            # Pull each remote child by digest; index annotations/platforms alone prove nothing.
+            docker pull --platform "linux/$arch" "$ref" > "remote-results/$arch-pull.log" 2>&1
+            docker image inspect "$ref" > "remote-results/$arch-config.json"
+            ARCH="$arch" python -c 'import json,os; d=json.load(open("remote-results/" + os.environ["ARCH"] + "-config.json")); assert len(d) == 1; c=d[0]; assert (c["Os"],c["Architecture"]) == ("linux",os.environ["ARCH"]); labels=c["Config"]["Labels"]; assert labels["org.opencontainers.image.version"] == os.environ["VERSION"]; assert labels["org.opencontainers.image.revision"] == os.environ["SOURCE_SHA"]'
+            # Re-test the published bytes, not a separately rebuilt/cached smoke tag.
+            docker run --rm --pull=never --platform "linux/$arch" --network none --cap-drop ALL \
+              --security-opt no-new-privileges --entrypoint /app/bin/wb-tls-bridge \
+              "$ref" --help > "remote-results/$arch-helper.log" 2>&1
+            name="wb2hub-remote-$arch"
+            docker run -d --pull=never --name "$name" --platform "linux/$arch" --network none \
+              --cap-drop ALL --security-opt no-new-privileges --pids-limit 256 \
+              --memory 2g --cpus 2 -e API_KEY=ci-only-not-a-production-key "$ref"
+            trap 'docker logs "$name" > "remote-results/$arch-smoke.log" 2>&1; docker rm -fv "$name"' EXIT
+            ready=false
+            attempt=0
+            while [ "$attempt" -lt 45 ]; do
+              attempt=$((attempt + 1))
+              if docker exec -e EXPECTED_VERSION="$VERSION" "$name" python -c 'import json,os,urllib.request,wb_proxy; r=urllib.request.urlopen("http://127.0.0.1:7863/health",timeout=3); d=json.load(r); v=os.environ["EXPECTED_VERSION"]; assert d["ok"] and d["accounts"] == 0; assert wb_proxy.running_version() == v; assert r.headers["Server"].split()[0].endswith("/" + v)'; then
+                ready=true
+                break
+              fi
+              sleep 2
+            done
+            docker logs "$name" > "remote-results/$arch-smoke.log" 2>&1
+            docker rm -fv "$name"
+            trap - EXIT
+            test "$ready" = true
+          done < remote-results/children.tsv
+          if [ "$PROMOTE_LATEST" = true ]; then
+            docker buildx imagetools create --tag "$IMAGE:latest" "$IMAGE@$DIGEST"
+            docker buildx imagetools inspect "$IMAGE:latest" --raw > latest-index.json
+            cmp version-index.json latest-index.json
+          fi
+          # Backticks in the Markdown printf formats are literal, not shell substitutions.
+          # shellcheck disable=SC2016
+          {
+            printf '## Published container image\n\n'
+            printf -- '- Image: `%s:%s`\n' "$IMAGE" "$VERSION"
+            printf -- '- Commit: `%s`\n' "$SOURCE_SHA"
+            printf -- '- Digest: `%s@%s`\n' "$IMAGE" "$DIGEST"
+            printf -- '- Latest promoted: `%s`\n' "$PROMOTE_LATEST"
+            printf -- '- Remote children (verified and smoke-tested by digest):\n'
+            while IFS="$tab" read -r arch child_digest; do
+              printf -- '  - linux/%s: `%s@%s`\n' "$arch" "$IMAGE" "$child_digest"
+            done < remote-results/children.tsv
+            printf -- '- Smoke: pulled remote linux/amd64 native; linux/arm64 QEMU; empty accounts, network disabled.\n'
+            printf -- '- Public anonymous pull still requires the package owner to set GHCR visibility to Public once.\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: container-publish-evidence
+          path: |
+            smoke-results/
+            remote-results/
+            *-index.json
+          if-no-files-found: warn
