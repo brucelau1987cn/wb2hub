@@ -5,17 +5,31 @@ on:
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      source_ref:
+        description: Immutable commit SHA resolved by the canonical release workflow
+        required: true
+        type: string
 permissions:
   contents: read
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name }}-${{ inputs.source_ref || github.ref }}
   cancel-in-progress: true
 jobs:
   test-build:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
+      - name: Validate reusable source SHA
+        if: github.event_name == 'workflow_call' || inputs.source_ref != ''
+        env:
+          SOURCE_SHA: ${{ inputs.source_ref }}
+        run: '[[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]'
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_ref || github.sha }}
+          persist-credentials: false
       - name: Validate both Compose entry points
         env:
           API_KEY: ci-only-not-a-production-key
@@ -23,6 +37,8 @@ jobs:
           python -m unittest discover -s tests -p test_compose_files.py -v
           docker compose -f compose.yml config --quiet
           docker compose -f docker-compose.yml config --quiet
+          docker compose -f compose.build.yml config --quiet
+          python -m unittest discover -s tests -p test_container_publish.py -v
       - name: Build runtime and helper from source
         run: docker build -t wb2hub:ci .
       - name: Build credential-free test image
@@ -44,7 +60,7 @@ jobs:
           set -euo pipefail
           docker run -d --name wb2hub-ci --network none --cap-drop ALL --security-opt no-new-privileges -e API_KEY=ci-only-not-a-production-key wb2hub:ci
           trap 'docker logs wb2hub-ci > test-results/smoke.log 2>&1; docker rm -fv wb2hub-ci' EXIT
-          for i in {1..30}; do
+          for _ in {1..30}; do
             if docker exec wb2hub-ci python -c 'import json,urllib.request; d=json.load(urllib.request.urlopen("http://127.0.0.1:7863/health",timeout=3)); assert d["ok"] and d["accounts"] == 0'; then
               exit 0
             fi
@@ -65,7 +81,15 @@ jobs:
       CGO_ENABLED: "0"
       GOFLAGS: -mod=readonly
     steps:
+      - name: Validate reusable source SHA
+        if: github.event_name == 'workflow_call' || inputs.source_ref != ''
+        env:
+          SOURCE_SHA: ${{ inputs.source_ref }}
+        run: '[[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]'
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_ref || github.sha }}
+          persist-credentials: false
       - uses: actions/setup-go@v5
         with:
           go-version: '1.26.11'

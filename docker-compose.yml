@@ -1,7 +1,6 @@
 services:
   wb2hub:
-    build: .
-    image: wb2hub:local
+    image: ghcr.io/brucelau1987cn/wb2hub:${WB2HUB_TAG:-latest}
     container_name: wb2hub
     restart: unless-stopped
     ports:
