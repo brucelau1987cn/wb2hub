@@ -1800,8 +1800,24 @@ class Account(object):
             return False
 
     def model_is_free(self, model):
-        """True when the realm catalogue marks `model` as a free one."""
-        return bool(model) and model in (self.free_models or ())
+        """True only while the published free-price authority is still valid."""
+        view = self.free_models
+        check = getattr(view, "is_free", None)
+        if check is not None:
+            return bool(model) and check(model, time.time())
+        return bool(model) and model in (view or ())
+
+    def publish_free_models(self, view):
+        """Called under the pool lock; never replace a newer catalogue snapshot."""
+        current = getattr(self.free_models, "revision", -1)
+        incoming = getattr(view, "revision", None)
+        if incoming is not None:
+            if incoming >= current:
+                self.free_models = view
+        elif current < 0:
+            # Keep the historical plain-set API for integrations/tests, but an
+            # unversioned writer cannot undo a versioned catalogue decision.
+            self.free_models = frozenset(view or ())
 
     def credit_limit_reached(self):
         """True when today's counted spend reached the daily credit limit.
@@ -4952,8 +4968,7 @@ class AccountPool(object):
             for account in self.accounts:
                 account.reserve_credits = _realm_limit(values, account.realm)
                 if free_models is not None:
-                    account.free_models = frozenset(
-                        free_models.get(account.realm) or ())
+                    account.publish_free_models(free_models.get(account.realm))
         return values
 
     def apply_expiring_window(self, values=None):
@@ -5057,8 +5072,7 @@ class AccountPool(object):
                     except (TypeError, ValueError):
                         account.daily_credits_today = None
                 if free_models is not None:
-                    account.free_models = frozenset(
-                        free_models.get(account.realm) or ())
+                    account.publish_free_models(free_models.get(account.realm))
                 now_blocked = account.credit_limit_reached()
                 if now_blocked != was_blocked:
                     if now_blocked:

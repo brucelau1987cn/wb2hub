@@ -9285,7 +9285,13 @@ function renderAvailableModels(){
 
     const c = credText.toLowerCase().replace('x', '');
     if(c === '0.00' || c === '0'){
-      credBadge = '<span class="badge ok" style="background:var(--accent2-soft);color:var(--accent2)">限时免费 0.00x</span>';
+      const promo = m.promotion;
+      const freeLabel = promo ? '限时免费 0.00x' : '免费 0.00x';
+      credBadge = '<span class="badge ok" style="background:var(--accent2-soft);color:var(--accent2)">' + freeLabel + '</span>';
+      if(promo && promo.valid_until){
+        credBadge += '<div style="font-size:11px;color:var(--dim);margin-top:2px">截止 '
+          + esc(String(promo.valid_until)) + ' · ' + esc(String(promo.timezone || '')) + '</div>';
+      }
     } else if(credText){
       // 统一成倍率写法：'x0.79' / '0.79' / 数字 0.5 都显示成 '0.79x' / '0.5x'。
       const raw = credText.replace(/^x/i, '') + 'x';

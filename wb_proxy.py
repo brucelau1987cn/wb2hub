@@ -1080,9 +1080,9 @@ BACKGROUND_MODEL_NAMES = tuple(
 )
 
 
-INTL_MODEL_ALIASES = {
-    "deepseek-v4.1-flash": "deepseek-v4.1-flash-sg",
-}
+# Explicit catalogue IDs are independent billing/routing targets. Never map a
+# free base model to a paid regional build, even if an older exit renamed it.
+INTL_MODEL_ALIASES = {}
 
 
 def intl_model_alias_enabled():
@@ -1094,14 +1094,10 @@ def intl_model_alias_enabled():
 def intl_model_alias(name, realm=None):
     """The intl upstream id for `name`, or `name` unchanged.
 
-    The intl exit renamed deepseek-v4.1-flash to the "-sg" build in 2026-11:
-    the desktop client's own catalogue (and the product config fetched from
-    www.workbuddy.ai) lists only deepseek-v4.1-flash-sg, while a request for
-    the old base id answers code 6004 "usage exceeds frequency limit" on
-    accounts whose base bucket is empty.
-
-    This is an outbound alias only. Clients and /v1/models keep the logical
-    id, and API-key model checks run before the alias is applied.
+    Base and -sg now coexist in the official catalogue with separate prices.
+    Keep both exact IDs stable so permissions, disabled lists and billing match.
+    The compatibility hook remains for probes and older callers; no mapping is
+    enabled by default.
     """
     text = str(name or "")
     if (realm or CURRENT_REALM) != "intl" or not intl_model_alias_enabled():
@@ -3001,7 +2997,7 @@ def apply_daily_credit_limit(refresh=False):
 def apply_reserve_credits(refresh=False):
     """Publish the reserve and, only when it is on, the realm free ids.
 
-    This reuses the existing 60-second local catalogue cache; it never folds
+    This reprojects the local catalogue at the current time; it never folds
     usage logs or adds network work. The settings-save path passes refresh=True
     so switching the guard off also clears the in-memory threshold.
     """
@@ -4257,6 +4253,8 @@ def remaining_schedule_weights():
 
 _free_models_cache = {"at": 0.0, "data": None}
 _FREE_MODELS_TTL = 60.0
+_free_models_lock = threading.Lock()
+_free_models_revision = 0
 
 
 def credits_is_free(value):
@@ -4269,96 +4267,61 @@ def credits_is_free(value):
     return str(value or "").strip().lower() in ("x0.00", "x0", "0", "0.00")
 
 
-def free_models_by_realm():
-    """realm -> set of model ids the catalogue marks free ("x0.00").
+def _local_effective_catalog(realm):
+    """One precedence-resolved, time-recomputed local view; never fetches.
 
-    Built from the bundled snapshot, the desktop cache file, and the live
-    ``_models_cache`` entry when it exists - all local reads, no network - and
-    cached for a minute so the request path pays nothing. The daily credit
-    guard uses it to tell paid models from free ones, per realm: the same id
-    can be free on one exit and paid on the other.
+    A lower-priority zero must not undo the current source's paid price.
+    Archived/desktop promotions retain their bounded schedule, not a free flag.
     """
-    now = time.time()
-    data = _free_models_cache.get("data")
-    if data is not None and (now - _free_models_cache.get("at", 0.0)) < _FREE_MODELS_TTL:
-        return data
-    out = {}
-    for realm, source in (("intl", getattr(wb_catalog, "STATIC_INTL_MODELS", [])),
-                          ("cn", getattr(wb_catalog, "STATIC_CN_MODELS", []))):
-        free = set()
-        for item in source or []:
-            if not isinstance(item, dict):
-                continue
-            mid = str(item.get("id") or "").strip()
-            if mid and credits_is_free(item.get("credits")):
-                free.add(mid)
-        cached = read_cached_remote_catalog(realm)
-        if cached:
-            for mid, item in (cached[1] or {}).items():
-                if isinstance(item, dict) and credits_is_free(item.get("credits")):
-                    free.add(str(mid))
-        # The live /v3/config result can contain a newly free model that neither
-        # the bundled snapshot nor the desktop cache file knows yet (hy4free).
-        live = (_models_cache.get(realm) or {}).get("data") or []
-        for mid, item in live:
-            if isinstance(item, dict) and credits_is_free(item.get("credits")):
-                free.add(str(mid))
-        out[realm] = free
-    _free_models_cache.update({"at": now, "data": out})
-    return out
+    live = (_models_cache.get(realm) or {}).get("data") or []
+    primary = list(live)
+    seen = {mid for mid, _ in primary}
+    cached = read_cached_remote_catalog(realm)
+    sources = [cached]
+    if not live and not cached:
+        try:
+            with open(catalog_cache_path(realm), encoding="utf-8") as fh:
+                sources.append(parse_remote_catalog(json.load(fh)))
+        except Exception:
+            pass
+    for source in sources:
+        if source:
+            ids, meta = source
+            for mid in ids:
+                if mid not in seen:
+                    seen.add(mid)
+                    primary.append((mid, meta.get(mid) or {}))
+    effective = dict(merge_catalog(primary, realm=realm, extras=True))
+    order = [mid for mid, _ in primary] + list(effective)
+    return [(mid, effective.pop(mid)) for mid in order if mid in effective]
+
+
+def free_models_by_realm():
+    """Current effective free IDs, revalidated across every activity boundary.
+
+    No free-set TTL or union: cached catalogue prices still contain schedules
+    and are reprojected locally on each guard evaluation (no network).
+    """
+    import wb_promotions
+    global _free_models_revision
+    # Serialize local source acquisition, projection and revision assignment.
+    # This lock never encloses a network fetch. Cache writers take it only at
+    # publication, so source order, not function-entry order, orders snapshots.
+    with _free_models_lock:
+        _free_models_revision += 1
+        revision = _free_models_revision
+        return {realm: wb_promotions.FreeModelSet(
+                    [(mid, item) for mid, item in _local_effective_catalog(realm)
+                     if credits_is_free(item.get("credits"))], revision)
+                for realm in ("intl", "cn")}
 
 
 def free_model_candidates(realm="intl"):
-    """Ordered free chat models for automatic daily-activity fallback.
-
-    The live catalogue is the source of truth; the desktop cache and bundled
-    snapshot only fill gaps. ``deepseek-v4.1-flash`` is deliberately excluded:
-    the intl alias sends it to the paid ``-sg`` build now, so it is the
-    preferred model rather than a free fallback. The same applies to every
-    ``-sg`` variant and to anything whose catalogue price is not x0.00.
-    """
+    """Only currently free exact outbound IDs, using the guard's same view."""
     r = realm if realm in ("intl", "cn") else "intl"
-    preferred = wb_accounts.DAILY_CHAT_MODEL
-    excluded = {preferred.lower(), (preferred + "-sg").lower()}
-    sources = []
-    live = (_models_cache.get(r) or {}).get("data") or []
-    if live:
-        sources.append(live)
-    cached = read_cached_remote_catalog(r)
-    if cached:
-        sources.append(list((cached[1] or {}).items()))
-    # The gateway's own last successful /v3/config copy. It is not part of the
-    # /v1/models read path, but it is the freshest local evidence on a headless
-    # install where the desktop app is absent and the 300s cache is cold.
-    try:
-        with open(catalog_cache_path(r), encoding="utf-8") as fh:
-            archived = parse_remote_catalog(json.load(fh))
-        if archived:
-            sources.append(list((archived[1] or {}).items()))
-    except Exception:
-        pass
-    sources.append(getattr(
-        wb_catalog, "STATIC_CN_MODELS" if r == "cn" else "STATIC_INTL_MODELS",
-        getattr(wb_catalog, "STATIC_MODELS", [])))
-    out = []
-    seen = set()
-    for source in sources:
-        for entry in source or []:
-            if isinstance(entry, tuple):
-                mid, item = entry
-            else:
-                mid = (entry or {}).get("id") if isinstance(entry, dict) else None
-                item = entry
-            mid = str(mid or "").strip()
-            if not mid or mid in seen or not is_chat_model(mid):
-                continue
-            if mid.lower() in excluded or mid.lower().endswith("-sg"):
-                continue
-            if not isinstance(item, dict) or not credits_is_free(item.get("credits")):
-                continue
-            seen.add(mid)
-            out.append(mid)
-    return out
+    return [mid for mid, item in _local_effective_catalog(r)
+            if is_chat_model(mid) and credits_is_free(item.get("credits"))]
+
 
 
 def _usage_snapshot_scope(realm, range, since, until):
@@ -11919,7 +11882,7 @@ def runtime_settings_view():
         "accounts_dir": ACCOUNTS_DIR,
         "usage_dir": USAGE_DIR,
         "settings_file": wb_settings.settings_path(ACCOUNTS_DIR),
-        "version": "0.3.1",
+        "version": "0.3.2",
     }
 def current_account():
     """Account used for display purposes (health / usage summaries)."""
@@ -12601,12 +12564,38 @@ def merge_catalog(primary, realm=None, extras=False):
             base = merged.get(mid) or {}
             base_reasoning = base.get("reasoning")
             live = dict(meta)
+            live.pop("promotion", None)
+            # Preserve the non-promotional price across cached re-projections.
+            if "_catalog_regular_credits" in live:
+                live["credits"] = live["_catalog_regular_credits"]
+            elif live.get("_catalog_promotions") is not None:
+                regular = live.get("credits")
+                if credits_is_free(regular) and base.get("credits"):
+                    regular = base["credits"]
+                live["_catalog_regular_credits"] = regular
+            if r == "intl":
+                # A promotional zero with no known regular price becomes
+                # unknown outside the validated window, never permanently free.
+                targeted = any(isinstance(p, dict)
+                               and isinstance(p.get("modelIds"), list)
+                               and mid in p["modelIds"]
+                               for p in live.get("_catalog_promotions") or [])
+                if targeted and credits_is_free(live.get("credits")):
+                    live["credits"] = (base.get("credits")
+                                       if not credits_is_free(base.get("credits")) else None)
+                import wb_promotions
+                promotion = wb_promotions.active_free_promotion(
+                    live.get("_catalog_promotions"), mid, time.time())
+                if promotion:
+                    live["credits"] = "x0.00"
+                    live["promotion"] = promotion
             # A live/cache catalogue can report x0.00 while the bundled table
             # knows the model is paid (issue #774). Do not let that placeholder
             # downgrade a known-paid model to "free"; all other fields update.
             if (credits_is_free(live.get("credits"))
                     and base.get("credits")
-                    and not credits_is_free(base.get("credits"))):
+                    and not credits_is_free(base.get("credits"))
+                    and not live.get("promotion")):
                 live.pop("credits", None)
             base.update(live)
             if isinstance(meta.get("reasoning"), dict):
@@ -12714,7 +12703,7 @@ def fetch_models(realm=None):
     with _lock:
         c = _models_cache.get(r) or {"at": 0.0, "data": None}
         if c["data"] and time.time() - c["at"] < 300:
-            return c["data"]
+            return merge_catalog(c["data"], realm=r, extras=True)
     # One upstream walk per realm even when several callers miss the cache at
     # the same moment: a batch of /v1/models requests must not turn into a
     # batch of upstream requests.
@@ -12722,7 +12711,7 @@ def fetch_models(realm=None):
         with _lock:
             c = _models_cache.get(r) or {"at": 0.0, "data": None}
             if c["data"] and time.time() - c["at"] < 300:
-                return c["data"]
+                return merge_catalog(c["data"], realm=r, extras=True)
         live, extras, source = curated_live_sources(r)
         if not live and r in ("intl", "all"):
             # The narrow endpoint is not the desktop catalogue, so it keeps the
@@ -12746,7 +12735,7 @@ def fetch_models(realm=None):
                 file_mtime = os.path.getmtime(product_config_path(r))
             except OSError:
                 file_mtime = None
-        with _lock:
+        with _free_models_lock, _lock:
             _models_cache[r] = {"at": time.time(), "data": entries}
             _free_models_cache.update({"at": 0.0, "data": None})
             _catalog_meta[r] = {"source": source, "fetched_at": time.time(),
@@ -12859,6 +12848,8 @@ def model_entry(mid, meta, realm=None):
     # ---- misc ----
     if meta.get("credits"):
         item["credits"] = meta["credits"]
+    if realm == "intl" and isinstance(meta.get("promotion"), dict):
+        item["promotion"] = dict(meta["promotion"])
     if meta.get("vendor"):
         item["vendor"] = meta["vendor"]
     if meta.get("temperature") is not None:
@@ -12911,7 +12902,7 @@ def _read_product_config_dir(cache_dir):
     for m in models:
         mid = m.get("id")
         if isinstance(mid, str) and mid:
-            out.append((mid, m))
+            out.append((mid, clean_catalog_metadata(m)))
     return out
 #: The desktop client's own product-config endpoint. The cache file that
 #: read_product_config_models() reads is this response written to disk, so
@@ -12988,6 +12979,12 @@ def _agent_model_lists(payload):
     return cli, other
 
 
+def clean_catalog_metadata(item):
+    """Strip derived price authority at every raw product-config ingress."""
+    return {key: value for key, value in item.items()
+            if key != "promotion" and not key.startswith("_catalog_")}
+
+
 def parse_remote_catalog(payload):
     """(ids, meta) from a /v3/config response, or None when it carries none.
 
@@ -13029,6 +13026,14 @@ def parse_remote_catalog(payload):
                 walk(value)
 
     walk(payload)
+    # Only the official product-config root is a source of promotion evidence.
+    root = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+    promotions = root.get("modelPromotions") if payload.get("code", 0) == 0 else None
+    for mid, item in list(meta.items()):
+        item = clean_catalog_metadata(item)
+        if isinstance(promotions, list):
+            item["_catalog_promotions"] = promotions
+        meta[mid] = item
     return ids, meta
 
 
@@ -13053,11 +13058,9 @@ def curate_remote_catalog(realm, ids, meta=None):
     """Trim a remote catalogue to the models the picker should offer.
 
       - virtual aliases (default-model ... auto) are not models;
-      - a "-sg" / "-x" build is dropped only when the same list also carries
-        the plain name: it is then just the paid variant of a model the picker
-        already shows. When the plain name is gone (upstream renamed
-        deepseek-v4.1-flash to -sg in 2026-11 and no longer lists the base),
-        the suffixed build *is* the model, so it must stay;
+      - a "-sg" / "-x" build is dropped when the plain name is also listed,
+        except intl DeepSeek base/-sg: these are independent billing targets,
+        so both keep their own metadata;
       - when a free ("x0.00") sibling exists, the free one is the one the
         picker shows, so the paid sibling is dropped;
       - everything else keeps its upstream order. Names the upstream does not
@@ -13086,7 +13089,9 @@ def curate_remote_catalog(realm, ids, meta=None):
         if not is_chat_model(mid):
             continue
         base = variant_base(mid)
-        if base and base in listed:
+        independent = realm == "intl" and mid in (
+            "deepseek-v4.1-flash", "deepseek-v4.1-flash-sg")
+        if base and base in listed and not independent:
             # 同名基名也在本次目录里 → 它是付费变体，交给下面的免费档规则
             continue
         if mid.endswith("-f"):
@@ -13199,7 +13204,7 @@ def refresh_catalog(realm):
                 for mid in curate_remote_catalog(realm, ids, meta)]
         entries = merge_catalog(live, realm=realm, extras=True)
         note_bundled_reasoning(realm, live, entries)
-        with _lock:
+        with _free_models_lock, _lock:
             _models_cache[realm] = {"at": time.time(), "data": entries}
             _free_models_cache.update({"at": 0.0, "data": None})
             _catalog_meta[realm] = {"source": "remote", "fetched_at": time.time(),
@@ -17270,7 +17275,11 @@ def schedule_window_probe(account, model, reset_at, cap=False, cap_at=0.0):
 def open_upstream(payload, session_key=None, target_realm=None, prebuilt_body=None,
                   allow_product_switch=True,
                   pin_account=None, defer_egress_success=False,
-                  allowed_accounts=None):
+                  allowed_accounts=None, free_only=False):
+    import wb_promotions
+    # Internal tool rounds, stream reopens and all protocol adapters share
+    # the HTTP request's immutable constraint; explicit kwargs only tighten it.
+    free_only = free_only or wb_promotions.request_free_only()
     # Refresh the daily guards before picking. The scan underneath is
     # incremental and TTL-cached, so this is a stat() plus a cached dict on
     # the hot path, and an account parked by any of the guards is skipped
@@ -17578,6 +17587,12 @@ def open_upstream(payload, session_key=None, target_realm=None, prebuilt_body=No
         req = urllib.request.Request(chat_url, data=attempt_data, method="POST",
                                      headers=req_headers)
         req.wb_exact_headers = list(req_headers.items())
+        # Revalidate immediately before *each* send, including retries and a
+        # backup realm. Keep this outside the transport exception classifier.
+        if free_only and model not in free_models_by_realm().get(realm, ()):
+            account_slot_release(account)
+            slot_held = None
+            raise RateLimited(None, "free model price is no longer active", wait=1)
         try:
             resp = wb_accounts.urlopen(req, timeout=header_timeout,
                                        proxy=account.proxy)
@@ -18052,6 +18067,10 @@ def realm_fallback_target(realm, model):
     """
     if realm != "intl":
         return ""
+    free = free_models_by_realm()
+    if model in free.get("intl", ()) and model not in free.get("cn", ()):
+        # An opt-in availability fallback is not consent to turn free into paid.
+        return ""
     if exclusive_realm(model):
         return ""
     texts, _ = _ensure_pools()
@@ -18084,9 +18103,20 @@ def open_upstream_with_fallback(payload, session_key=None, target_realm=None,
     越过它。
     """
     realm = target_realm or detect_model_realm(payload.get("model")) or CURRENT_REALM
+    # Capture the caller's price constraint before any attempt can advance the
+    # clock or replace the catalogue. A later paid price cannot relax consent.
+    import wb_promotions
+    entry_free = free_models_by_realm() if realm == "intl" else {}
+    free_only = (wb_promotions.request_free_only()
+                 or payload.get("model") in entry_free.get("intl", ()))
+    if free_only:
+        wb_promotions.require_free_only()
+        kwargs["free_only"] = True
 
     def _backup_or_raise(exc):
         if not allow_realm_fallback or not realm_fallback_enabled():
+            raise exc
+        if free_only and payload.get("model") not in free_models_by_realm().get("cn", ()):
             raise exc
         backup = realm_fallback_target(realm, payload.get("model"))
         if not backup:
@@ -21358,7 +21388,7 @@ class Handler(BaseHTTPRequestHandler):
             super().finish()
         except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
             pass
-    server_version = "wb-proxy/0.3.1"
+    server_version = "wb-proxy/0.3.2"
     def log_message(self, fmt, *args):
         # 静默过滤前端看板高频定时心跳的正常 200 GET 请求（/logs、/usage、/accounts 轮询等）
         # 避免自增死循环刷屏与日志污染。遇 4xx/5xx 异常或所有非 GET 业务操作依然如实记录。
@@ -27197,7 +27227,15 @@ class Handler(BaseHTTPRequestHandler):
                                reset_at=reset_at)
 
         session_scope = wb_session.enter(self.key_entry)
+        import wb_promotions
+        price_scope = None
         try:
+            # Bind once before protocol conversion or model I/O. Never derive
+            # consent again at an internal round boundary after tools ran.
+            price_realm = self._request_realm() or CURRENT_REALM
+            price_free = (price_realm == "intl" and payload.get("model")
+                          in free_models_by_realm().get("intl", ()))
+            price_scope = wb_promotions.enter_request(price_free)
             if is_messages_route:
                 if path.endswith("/count_tokens"):
                     return self._handle_messages_count_tokens(payload)
@@ -27222,6 +27260,8 @@ class Handler(BaseHTTPRequestHandler):
             finally:
                 _chat_slots.release()
         finally:
+            if price_scope is not None:
+                wb_promotions.leave_request(price_scope)
             wb_session.leave(session_scope)
             _release_key_slot(self.key_entry)
 
